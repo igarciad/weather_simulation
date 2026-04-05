@@ -9,8 +9,13 @@
 #include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
+#include <thread>
+#include <functional>
+#include <vector>
 
 const bool saveToFile = true;
+
+static inline float sq(float x) { return x * x; }
 
 
 ///////////////////////////////////////
@@ -32,6 +37,8 @@ Grid3D gridInit;
 Grid3D gridRslow;
 Ground3D ground;
 RadStruct radStruct;
+
+unsigned numThreads;
 
 /* Copy to the structs the current state of the simulation */
 void copyCurrentState(Grid3D& _currGrid, Ground3D& _currGround) {
@@ -73,77 +80,86 @@ void saveToHDDCurrentState() {
 
 /* STEP 1 Fundamental Equations */
 void simulateSTEP1(
+  int nT,
   const float dT, const int gridX, const int gridY, const int gridZ, const float simulationTime,
   const float gridSizeI, const float gridSizeJ, float *gridSizeK,
   Grid3D& prevGC, Grid3D& currGC, Grid3D& nextGC,
   Grid3D& gridRslow, Grid3D& gridInit) {
 
-  for (int k = 1; k < gridZ - 1; k++) {
+  const float Kx = 500.0f; // diffusion coefficients
+  const float Kz = 100.0f;
+  const float inv_gridSizeI = 1.0f / gridSizeI;
+  const float inv_gridSizeJ = 1.0f / gridSizeJ;
+  const float Kx_over_gridSizeI2 = Kx / (gridSizeI * gridSizeI);
+  const float Ky_over_gridSizeJ2 = Ky / (gridSizeJ * gridSizeJ);
+  const float Ky_over_gridSizeI2 = Ky / (gridSizeI * gridSizeI); // Note: original code uses gridSizeI here for Pi/QV/QC/QR y-diffusion
+  const float cmax2 = cmax * cmax;
+
+  int span = (gridZ - 2 + numThreads - 1) / numThreads;
+  for (int k = 1 + nT * span; k < 1 + (nT + 1) * span && k < gridZ - 1; k++) {
+    const float Kz_over_gridSizeK2 = Kz / (gridSizeK[k] * gridSizeK[k]);
     for (int j = 0; j < gridY; j++) {
       for (int i = 0; i < gridX; i++) {
 
         int km1 = k - 1;
         if (km1 < 0) km1 = 0;
 
-        const float Kx = 500.0f; // diffusion coefficients
-        const float Kz = 100.0f;
-
         gridRslow(U, i, j, k) =
-          -1.0f / gridSizeI * (powf(0.5f * (currGC(U, i + 1, j, k) + currGC(U, i, j, k)), 2) - powf(0.5f * (currGC(U, i, j, k) + currGC(U, i - 1, j, k)), 2)) // -duu/dx
+          -inv_gridSizeI * (sq(0.5f * (currGC(U, i + 1, j, k) + currGC(U, i, j, k))) - sq(0.5f * (currGC(U, i, j, k) + currGC(U, i - 1, j, k)))) // -duu/dx
 
-          - 1.0f / gridSizeJ * (
+          - inv_gridSizeJ * (
           0.5f * (currGC(U, i, j + 1, k) + currGC(U, i, j, k)) * 0.5f * (currGC(V, i, j + 1, k) + currGC(V, i - 1, j + 1, k))
           - 0.5f * (currGC(U, i, j, k) + currGC(U, i, j - 1, k)) * 0.5f * (currGC(V, i, j, k) + currGC(V, i - 1, j, k)))// -duv/dy
 
           - 1.0f / (currGC(RO, i, j, k) * gridSizeK[k]) * (
           0.5f * (currGC(RO, i, j, k + 1) + currGC(RO, i, j, k)) * 0.5f * (currGC(W, i, j, k + 1) + currGC(W, i - 1, j, k + 1)) * 0.5f * (currGC(U, i, j, k + 1) + currGC(U, i, j, k))
           - 0.5f * (currGC(RO, i, j, k) + currGC(RO, i, j, k - 1)) * 0.5f * (currGC(W, i, j, k) + currGC(W, i - 1, j, k)) * 0.5f * (currGC(U, i, j, k - 1) + currGC(U, i, j, k))) // -dpuw/dz
-          - 1.0f / gridSizeI * (cpd * (gridInit(THETA, i, j, k) + 0.61f * gridInit(QV, i, j, k)) * (currGC(Pi, i, j, k) - currGC(Pi, i - 1, j, k))) // -cpd*T*dP/dx
-          + Kx / powf(gridSizeI, 2) * (prevGC(U, i + 1, j, k) - 2.0f * prevGC(U, i, j, k) + prevGC(U, i - 1, j, k))
-          + Ky / powf(gridSizeJ, 2) * (prevGC(U, i, j + 1, k) - 2.0f * prevGC(U, i, j, k) + prevGC(U, i, j - 1, k))
-          + Kz / powf(gridSizeK[k], 2) * ((prevGC(U, i, j, k + 1) - gridInit(U, i, j, k + 1)) - 2.0f * (prevGC(U, i, j, k) - gridInit(U, i, j, k)) + (prevGC(U, i, j, k - 1) - gridInit(U, i, j, k - 1))); // Diffusion (implicit)
+          - inv_gridSizeI * (cpd * (gridInit(THETA, i, j, k) + 0.61f * gridInit(QV, i, j, k)) * (currGC(Pi, i, j, k) - currGC(Pi, i - 1, j, k))) // -cpd*T*dP/dx
+          + Kx_over_gridSizeI2 * (prevGC(U, i + 1, j, k) - 2.0f * prevGC(U, i, j, k) + prevGC(U, i - 1, j, k))
+          + Ky_over_gridSizeJ2 * (prevGC(U, i, j + 1, k) - 2.0f * prevGC(U, i, j, k) + prevGC(U, i, j - 1, k))
+          + Kz_over_gridSizeK2 * ((prevGC(U, i, j, k + 1) - gridInit(U, i, j, k + 1)) - 2.0f * (prevGC(U, i, j, k) - gridInit(U, i, j, k)) + (prevGC(U, i, j, k - 1) - gridInit(U, i, j, k - 1))); // Diffusion (implicit)
 
 
         gridRslow(V, i, j, k) =
-          -1.0f / gridSizeI * (
+          -inv_gridSizeI * (
           0.5f * (currGC(V, i + 1, j, k) + currGC(V, i, j, k)) * 0.5f * (currGC(U, i + 1, j, k) + currGC(U, i + 1, j - 1, k))
           - 0.5f * (currGC(V, i, j, k) + currGC(V, i - 1, j, k)) * 0.5f * (currGC(U, i, j - 1, k) + currGC(U, i, j, k)))// -dvu/dx 
 
-          - 1.0f / gridSizeJ * (powf(0.5f * (currGC(V, i, j + 1, k) + currGC(V, i, j, k)), 2) - powf(0.5f * (currGC(V, i, j, k) + currGC(V, i, j - 1, k)), 2)) // -dvv/dy
+          - inv_gridSizeJ * (sq(0.5f * (currGC(V, i, j + 1, k) + currGC(V, i, j, k))) - sq(0.5f * (currGC(V, i, j, k) + currGC(V, i, j - 1, k)))) // -dvv/dy
 
           - 1.0f / (currGC(RO, i, j, k) * gridSizeK[k]) * (
           0.5f * (currGC(RO, i, j, k + 1) + currGC(RO, i, j, k)) * 0.5f * (currGC(W, i, j, k + 1) + currGC(W, i, j - 1, k + 1)) * 0.5f * (currGC(V, i, j, k + 1) + currGC(V, i, j, k))
           - 0.5f * (currGC(RO, i, j, k) + currGC(RO, i, j, k - 1)) * 0.5f * (currGC(W, i, j, k) + currGC(W, i, j - 1, k)) * 0.5f * (currGC(V, i, j, k - 1) + currGC(V, i, j, k))) // -dpvw/dz
-          - 1.0f / gridSizeJ * (cpd * (gridInit(THETA, i, j, k) + 0.61f * gridInit(QV, i, j, k)) * (currGC(Pi, i, j, k) - currGC(Pi, i, j - 1, k))) // -cpd*T*dP/dx
-          + Kx / powf(gridSizeI, 2) * (prevGC(V, i + 1, j, k) - 2.0f * prevGC(V, i, j, k) + prevGC(V, i - 1, j, k))
-          + Ky / powf(gridSizeJ, 2) * (prevGC(V, i, j + 1, k) - 2.0f * prevGC(V, i, j, k) + prevGC(V, i, j - 1, k))
-          + Kz / powf(gridSizeK[k], 2) * ((prevGC(V, i, j, k + 1) - gridInit(V, i, j, k + 1)) - 2.0f * (prevGC(V, i, j, k) - gridInit(V, i, j, k)) + (prevGC(V, i, j, k - 1) - gridInit(V, i, j, k - 1))); // Diffusion (implicit)
+          - inv_gridSizeJ * (cpd * (gridInit(THETA, i, j, k) + 0.61f * gridInit(QV, i, j, k)) * (currGC(Pi, i, j, k) - currGC(Pi, i, j - 1, k))) // -cpd*T*dP/dx
+          + Kx_over_gridSizeI2 * (prevGC(V, i + 1, j, k) - 2.0f * prevGC(V, i, j, k) + prevGC(V, i - 1, j, k))
+          + Ky_over_gridSizeJ2 * (prevGC(V, i, j + 1, k) - 2.0f * prevGC(V, i, j, k) + prevGC(V, i, j - 1, k))
+          + Kz_over_gridSizeK2 * ((prevGC(V, i, j, k + 1) - gridInit(V, i, j, k + 1)) - 2.0f * (prevGC(V, i, j, k) - gridInit(V, i, j, k)) + (prevGC(V, i, j, k - 1) - gridInit(V, i, j, k - 1))); // Diffusion (implicit)
 
         gridRslow(W, i, j, k) =
-          -1.0f / gridSizeI * (
+          -inv_gridSizeI * (
           0.5f * (currGC(U, i + 1, j, k) + currGC(U, i + 1, j, k - 1)) * 0.5f * (currGC(W, i + 1, j, k) + currGC(W, i, j, k))
           - 0.5f * (currGC(U, i, j, k) + currGC(U, i, j, k - 1)) * 0.5f * (currGC(W, i, j, k) + currGC(W, i - 1, j, k))) // -duw/dx
 
-          - 1.0f / gridSizeJ * (
+          - inv_gridSizeJ * (
           0.5f * (currGC(V, i, j + 1, k) + currGC(V, i, j + 1, k - 1)) * 0.5f * (currGC(W, i, j + 1, k) + currGC(W, i, j, k))
           - 0.5f * (currGC(V, i, j, k) + currGC(V, i, j, k - 1)) * 0.5f * (currGC(W, i, j, k) + currGC(W, i, j - 1, k))) // -duw/dx
 
           - 1.0f / (0.5f * (currGC(RO, i, j, k) + currGC(RO, i, j, k - 1)) * 0.5f * (gridSizeK[k] + gridSizeK[km1])) *
-          (currGC(RO, i, j, k) * powf(0.5f * (currGC(W, i, j, k + 1) + currGC(W, i, j, k)), 2) - currGC(RO, i, j, k - 1) * powf(0.5f * (currGC(W, i, j, k) + currGC(W, i, j, k - 1)), 2)) // -dpww/dz
+          (currGC(RO, i, j, k) * sq(0.5f * (currGC(W, i, j, k + 1) + currGC(W, i, j, k))) - currGC(RO, i, j, k - 1) * sq(0.5f * (currGC(W, i, j, k) + currGC(W, i, j, k - 1)))) // -dpww/dz
           - 1.0f / (0.5f * (gridSizeK[k] + gridSizeK[km1])) *
           (cpd * 0.5f * (gridInit(THETA, i, j, k) + 0.61f * gridInit(QV, i, j, k) + gridInit(THETA, i, j, k - 1) + 0.61f * gridInit(QV, i, j, k - 1))
           * (currGC(Pi, i, j, k) - currGC(Pi, i, j, k - 1))) // -cpd* T*dP/dz
           + g  * 0.5f * (currGC(THETA, i, j, k) / gridInit(THETA, i, j, k) + currGC(THETA, i, j, k - 1) / gridInit(THETA, i, j, k - 1)
           + 0.61f* (currGC(QV, i, j, k) + currGC(QV, i, j, k - 1)) - (currGC(QC, i, j, k) + currGC(QC, i, j, k - 1) + currGC(QR, i, j, k) + currGC(QR, i, j, k - 1))) // B=g* T'/T
-          + Kx / powf(gridSizeI, 2) * (prevGC(W, i + 1, j, k) - 2.0f * prevGC(W, i, j, k) + prevGC(W, i - 1, j, k)) // Diffusion (implicit)
-          + Ky / powf(gridSizeJ, 2) * (prevGC(W, i, j + 1, k) - 2.0f * prevGC(W, i, j, k) + prevGC(W, i, j - 1, k)) // Diffusion (implicit)
-          + Kz / powf(gridSizeK[k], 2) * (prevGC(W, i, j, k + 1) - 2.0f * prevGC(W, i, j, k) + prevGC(W, i, j, k - 1)); // d2w/dx2+d2w/dz2
+          + Kx_over_gridSizeI2 * (prevGC(W, i + 1, j, k) - 2.0f * prevGC(W, i, j, k) + prevGC(W, i - 1, j, k)) // Diffusion (implicit)
+          + Ky_over_gridSizeJ2 * (prevGC(W, i, j + 1, k) - 2.0f * prevGC(W, i, j, k) + prevGC(W, i, j - 1, k)) // Diffusion (implicit)
+          + Kz_over_gridSizeK2 * (prevGC(W, i, j, k + 1) - 2.0f * prevGC(W, i, j, k) + prevGC(W, i, j, k - 1)); // d2w/dx2+d2w/dz2
 
         gridRslow(THETA, i, j, k) =
-          -1.0f / gridSizeI * (currGC(U, i + 1, j, k) * 0.5f * (currGC(THETA, i + 1, j, k) + currGC(THETA, i, j, k))
+          -inv_gridSizeI * (currGC(U, i + 1, j, k) * 0.5f * (currGC(THETA, i + 1, j, k) + currGC(THETA, i, j, k))
           - currGC(U, i, j, k) * 0.5f * (currGC(THETA, i, j, k) + currGC(THETA, i - 1, j, k))) // -duT/dx
 
-          - 1.0f / gridSizeJ * (currGC(V, i, j + 1, k) * 0.5f * (currGC(THETA, i, j + 1, k) + currGC(THETA, i, j, k))
+          - inv_gridSizeJ * (currGC(V, i, j + 1, k) * 0.5f * (currGC(THETA, i, j + 1, k) + currGC(THETA, i, j, k))
           - currGC(V, i, j, k) * 0.5f * (currGC(THETA, i, j, k) + currGC(THETA, i, j - 1, k))) // -dvT/dx NN
 
           - 1.0f / (currGC(RO, i, j, k) * gridSizeK[k]) * (
@@ -152,12 +168,12 @@ void simulateSTEP1(
           - 1.0f / (currGC(RO, i, j, k)) * 0.5f * (
           0.5f * (currGC(RO, i, j, k + 1) + currGC(RO, i, j, k)) * currGC(W, i, j, k + 1) * (gridInit(THETA, i, j, k + 1) - gridInit(THETA, i, j, k)) / gridSizeK[k + 1]
           + 0.5f * (currGC(RO, i, j, k) + currGC(RO, i, j, k - 1)) * currGC(W, i, j, k) * (gridInit(THETA, i, j, k) - gridInit(THETA, i, j, k - 1)) / gridSizeK[k]) // -w/p*dpT/dz (mean state)
-          + Kx / powf(gridSizeI, 2) * (prevGC(THETA, i + 1, j, k) - 2.0f * prevGC(THETA, i, j, k) + prevGC(THETA, i - 1, j, k)) // Diffusion (implicit)
-          + Ky / powf(gridSizeJ, 2) * (prevGC(THETA, i, j + 1, k) - 2.0f * prevGC(THETA, i, j, k) + prevGC(THETA, i, j - 1, k)) // Diffusion (implicit)
-          + Kz / powf(gridSizeK[k], 2) * (prevGC(THETA, i, j, k + 1) - 2.0f * prevGC(THETA, i, j, k) + prevGC(THETA, i, j, k - 1)); // d2T/dx2+d2T/dz2
+          + Kx_over_gridSizeI2 * (prevGC(THETA, i + 1, j, k) - 2.0f * prevGC(THETA, i, j, k) + prevGC(THETA, i - 1, j, k)) // Diffusion (implicit)
+          + Ky_over_gridSizeJ2 * (prevGC(THETA, i, j + 1, k) - 2.0f * prevGC(THETA, i, j, k) + prevGC(THETA, i, j - 1, k)) // Diffusion (implicit)
+          + Kz_over_gridSizeK2 * (prevGC(THETA, i, j, k + 1) - 2.0f * prevGC(THETA, i, j, k) + prevGC(THETA, i, j, k - 1)); // d2T/dx2+d2T/dz2
 
         gridRslow(Pi, i, j, k) =
-          -1.0f * (powf(cmax, 2) / (currGC(RO, i, j, k) * cpd * powf(gridInit(THETA, i, j, k) + 0.61f * gridInit(QV, i, j, k), 2))) * (// multiplier -cs^2/(cpd* p*T^2)
+          -1.0f * (cmax2 / (currGC(RO, i, j, k) * cpd * sq(gridInit(THETA, i, j, k) + 0.61f * gridInit(QV, i, j, k)))) * (// multiplier -cs^2/(cpd* p*T^2)
           +(currGC(RO, i, j, k) * (gridInit(THETA, i, j, k) + 0.61f * gridInit(QV, i, j, k)) * (currGC(U, i + 1, j, k) - currGC(U, i, j, k))) / gridSizeI // pTdu/dx
 
           + (currGC(RO, i, j, k) * (gridInit(THETA, i, j, k) + 0.61f * gridInit(QV, i, j, k)) * (currGC(V, i, j + 1, k) - currGC(V, i, j, k))) / gridSizeJ // pTdv/dx
@@ -165,16 +181,16 @@ void simulateSTEP1(
           + (0.5f * (currGC(RO, i, j, k + 1) + currGC(RO, i, j, k)) * currGC(W, i, j, k + 1) * 0.5f * (gridInit(THETA, i, j, k + 1) + gridInit(THETA, i, j, k))
           - 0.5f * (currGC(RO, i, j, k) + currGC(RO, i, j, k - 1)) * currGC(W, i, j, k) * 0.5f * (gridInit(THETA, i, j, k) + gridInit(THETA, i, j, k - 1))) / gridSizeK[k] // pTdw/dz
           )
-          + Kx / powf(gridSizeI, 2) * (prevGC(Pi, i + 1, j, k) - 2.0f * prevGC(Pi, i, j, k) + prevGC(Pi, i - 1, j, k)) // Diffusion (implicit)
-          + Ky / powf(gridSizeI, 2) * (prevGC(Pi, i, j + 1, k) - 2.0f * prevGC(Pi, i, j, k) + prevGC(Pi, i, j - 1, k)) // Diffusion (implicit)
-          + Kz / powf(gridSizeK[k], 2) * (prevGC(Pi, i, j, k + 1) - 2.0f * prevGC(Pi, i, j, k) + prevGC(Pi, i, j, k - 1)); // d2P/dx2+d2P/dz2
+          + Kx_over_gridSizeI2 * (prevGC(Pi, i + 1, j, k) - 2.0f * prevGC(Pi, i, j, k) + prevGC(Pi, i - 1, j, k)) // Diffusion (implicit)
+          + Ky_over_gridSizeI2 * (prevGC(Pi, i, j + 1, k) - 2.0f * prevGC(Pi, i, j, k) + prevGC(Pi, i, j - 1, k)) // Diffusion (implicit)
+          + Kz_over_gridSizeK2 * (prevGC(Pi, i, j, k + 1) - 2.0f * prevGC(Pi, i, j, k) + prevGC(Pi, i, j, k - 1)); // d2P/dx2+d2P/dz2
 
         // Moisture terms
         gridRslow(QV, i, j, k) =
-          -1.0f / gridSizeI * (currGC(U, i + 1, j, k) * 0.5f * (currGC(QV, i + 1, j, k) + currGC(QV, i, j, k))
+          -inv_gridSizeI * (currGC(U, i + 1, j, k) * 0.5f * (currGC(QV, i + 1, j, k) + currGC(QV, i, j, k))
           - currGC(U, i, j, k) * 0.5f * (currGC(QV, i, j, k) + currGC(QV, i - 1, j, k))) // -duqv/dx
 
-          - 1.0f / gridSizeJ * (currGC(V, i, j + 1, k) * 0.5f * (currGC(QV, i, j + 1, k) + currGC(QV, i, j, k))
+          - inv_gridSizeJ * (currGC(V, i, j + 1, k) * 0.5f * (currGC(QV, i, j + 1, k) + currGC(QV, i, j, k))
           - currGC(V, i, j, k) * 0.5f * (currGC(QV, i, j, k) + currGC(QV, i, j - 1, k))) // -dvqv/dy
 
           - 1.0f / (currGC(RO, i, j, k) * gridSizeK[k]) * (
@@ -183,37 +199,37 @@ void simulateSTEP1(
           - 1.0f / (currGC(RO, i, j, k)) * 0.5f * (
           0.5f * (currGC(RO, i, j, k + 1) + currGC(RO, i, j, k)) * currGC(W, i, j, k + 1) * (gridInit(QV, i, j, k + 1) - gridInit(QV, i, j, k)) / gridSizeK[k + 1]
           + 0.5f * (currGC(RO, i, j, k) + currGC(RO, i, j, k - 1)) * currGC(W, i, j, k) * (gridInit(QV, i, j, k) - gridInit(QV, i, j, k - 1)) / gridSizeK[k]) // -w/p*dpqv/dz (mean state)
-          + Kx / powf(gridSizeI, 2) * (prevGC(QV, i + 1, j, k) - 2.0f * prevGC(QV, i, j, k) + prevGC(QV, i - 1, j, k)) // Diffusion (implicit)
-          + Ky / powf(gridSizeI, 2) * (prevGC(QV, i, j + 1, k) - 2.0f * prevGC(QV, i, j, k) + prevGC(QV, i, j - 1, k)) // Diffusion (implicit)
-          + Kz / powf(gridSizeK[k], 2) * (prevGC(QV, i, j, k + 1) - 2.0f * prevGC(QV, i, j, k) + prevGC(QV, i, j, k - 1)); // d2q/dx2+d2q/dz2
+          + Kx_over_gridSizeI2 * (prevGC(QV, i + 1, j, k) - 2.0f * prevGC(QV, i, j, k) + prevGC(QV, i - 1, j, k)) // Diffusion (implicit)
+          + Ky_over_gridSizeI2 * (prevGC(QV, i, j + 1, k) - 2.0f * prevGC(QV, i, j, k) + prevGC(QV, i, j - 1, k)) // Diffusion (implicit)
+          + Kz_over_gridSizeK2 * (prevGC(QV, i, j, k + 1) - 2.0f * prevGC(QV, i, j, k) + prevGC(QV, i, j, k - 1)); // d2q/dx2+d2q/dz2
 
         gridRslow(QC, i, j, k) =
-          -1.0f / gridSizeI * (currGC(U, i + 1, j, k) * 0.5f * (currGC(QC, i + 1, j, k) + currGC(QC, i, j, k))
+          -inv_gridSizeI * (currGC(U, i + 1, j, k) * 0.5f * (currGC(QC, i + 1, j, k) + currGC(QC, i, j, k))
           - currGC(U, i, j, k) * 0.5f * (currGC(QC, i, j, k) + currGC(QC, i - 1, j, k))) // -duqv/dx
 
-          - 1.0f / gridSizeJ * (currGC(V, i, j + 1, k) * 0.5f * (currGC(QC, i, j + 1, k) + currGC(QC, i, j, k))
+          - inv_gridSizeJ * (currGC(V, i, j + 1, k) * 0.5f * (currGC(QC, i, j + 1, k) + currGC(QC, i, j, k))
           - currGC(V, i, j, k) * 0.5f * (currGC(QC, i, j, k) + currGC(QC, i, j - 1, k))) // -duqv/dx
 
           - 1.0f / (currGC(RO, i, j, k) * gridSizeK[k]) * (
           0.5f * (currGC(RO, i, j, k + 1) + currGC(RO, i, j, k)) * currGC(W, i, j, k + 1) * 0.5f * (currGC(QC, i, j, k + 1) + currGC(QC, i, j, k))
           - 0.5f * (currGC(RO, i, j, k) + currGC(RO, i, j, k - 1)) * currGC(W, i, j, k) * 0.5f * (currGC(QC, i, j, k) + currGC(QC, i, j, k - 1))) // -dpwqv/dz
-          + Kx / powf(gridSizeI, 2) * (prevGC(QC, i + 1, j, k) - 2.0f * prevGC(QC, i, j, k) + prevGC(QC, i - 1, j, k)) // Diffusion (implicit)
-          + Ky / powf(gridSizeI, 2) * (prevGC(QC, i, j + 1, k) - 2.0f * prevGC(QC, i, j, k) + prevGC(QC, i, j - 1, k)) // Diffusion (implicit)
-          + Kz / powf(gridSizeK[k], 2) * (prevGC(QC, i, j, k + 1) - 2.0f * prevGC(QC, i, j, k) + prevGC(QC, i, j, k - 1)); // d2q/dx2+d2q/dz2
+          + Kx_over_gridSizeI2 * (prevGC(QC, i + 1, j, k) - 2.0f * prevGC(QC, i, j, k) + prevGC(QC, i - 1, j, k)) // Diffusion (implicit)
+          + Ky_over_gridSizeI2 * (prevGC(QC, i, j + 1, k) - 2.0f * prevGC(QC, i, j, k) + prevGC(QC, i, j - 1, k)) // Diffusion (implicit)
+          + Kz_over_gridSizeK2 * (prevGC(QC, i, j, k + 1) - 2.0f * prevGC(QC, i, j, k) + prevGC(QC, i, j, k - 1)); // d2q/dx2+d2q/dz2
 
         gridRslow(QR, i, j, k) =
-          -1.0f / gridSizeI * (currGC(U, i + 1, j, k) * 0.5f * (currGC(QR, i + 1, j, k) + currGC(QR, i, j, k))
+          -inv_gridSizeI * (currGC(U, i + 1, j, k) * 0.5f * (currGC(QR, i + 1, j, k) + currGC(QR, i, j, k))
           - currGC(U, i, j, k) * 0.5f * (currGC(QR, i, j, k) + currGC(QR, i - 1, j, k))) // -duqv/dx
 
-          - 1.0f / gridSizeJ * (currGC(V, i, j + 1, k) * 0.5f * (currGC(QR, i, j + 1, k) + currGC(QR, i, j, k))
+          - inv_gridSizeJ * (currGC(V, i, j + 1, k) * 0.5f * (currGC(QR, i, j + 1, k) + currGC(QR, i, j, k))
           - currGC(V, i, j, k) * 0.5f * (currGC(QR, i, j, k) + currGC(QR, i, j - 1, k))) // -dvqv/dy
 
           - 1.0f / (currGC(RO, i, j, k) * gridSizeK[k]) * (
           0.5f * (currGC(RO, i, j, k + 1) + currGC(RO, i, j, k)) * currGC(W, i, j, k + 1) * 0.5f * (currGC(QR, i, j, k + 1) + currGC(QR, i, j, k))
           - 0.5f * (currGC(RO, i, j, k) + currGC(RO, i, j, k - 1)) * currGC(W, i, j, k) * 0.5f * (currGC(QR, i, j, k) + currGC(QR, i, j, k - 1))) // -dpwqv/dz
-          + Kx / powf(gridSizeI, 2) * (prevGC(QR, i + 1, j, k) - 2.0f * prevGC(QR, i, j, k) + prevGC(QR, i - 1, j, k)) // Diffusion (implicit)
-          + Ky / powf(gridSizeI, 2) * (prevGC(QR, i, j + 1, k) - 2.0f * prevGC(QR, i, j, k) + prevGC(QR, i, j - 1, k)) // Diffusion (implicit)
-          + Kz / powf(gridSizeK[k], 2) * (prevGC(QR, i, j, k + 1) - 2.0f * prevGC(QR, i, j, k) + prevGC(QR, i, j, k - 1)); // d2q/dx2+d2q/dz2
+          + Kx_over_gridSizeI2 * (prevGC(QR, i + 1, j, k) - 2.0f * prevGC(QR, i, j, k) + prevGC(QR, i - 1, j, k)) // Diffusion (implicit)
+          + Ky_over_gridSizeI2 * (prevGC(QR, i, j + 1, k) - 2.0f * prevGC(QR, i, j, k) + prevGC(QR, i, j - 1, k)) // Diffusion (implicit)
+          + Kz_over_gridSizeK2 * (prevGC(QR, i, j, k + 1) - 2.0f * prevGC(QR, i, j, k) + prevGC(QR, i, j, k - 1)); // d2q/dx2+d2q/dz2
 
         gridRslow(RO, i, j, k) = 0.0f;
       }
@@ -223,12 +239,14 @@ void simulateSTEP1(
 
 /* STEP2: Kelsner Microphysics */
 void simulateSTEP2(
+  int nT,
   const float dT, const int gridX, const int gridY, const int gridZ, const float simulationTime,
   const float gridSizeI, const float gridSizeJ, float *gridSizeK,
   Grid3D& prevGC, Grid3D& currGC, Grid3D& nextGC,
   Grid3D& gridRslow, Grid3D& gridInit, RadStruct& st) {
 
-  for (int k = 1; k < gridZ - 1; k++) {
+  int span = (gridZ - 2 + numThreads - 1) / numThreads;
+  for (int k = 1 + nT * span; k < 1 + (nT + 1) * span && k < gridZ - 1; k++) {
     for (int j = 0; j < gridY; j++) {
       for (int i = 0; i < gridX; i++) {
 
@@ -255,7 +273,7 @@ void simulateSTEP2(
           ((prevGC(THETA, i, j, k) + gridInit(THETA, i, j, k)) * ((prevGC(Pi, i, j, k) + gridInit(Pi, i, j, k))) - 36.0f)); // Saturation mixing ratio
         prevGC(QV, i, j, k) = std::max<float>(prevGC(QV, i, j, k), -1.0f * gridInit(QV, i, j, k)); // remove negative values
         float rsub = qvs * (7.5f * logf(10.0f) * (273.0f - 36.0f) *Llv / cpd) /
-          powf(gridInit(Pi, i, j, k) * (prevGC(THETA, i, j, k) + gridInit(THETA, i, j, k)), 2);
+          sq(gridInit(Pi, i, j, k) * (prevGC(THETA, i, j, k) + gridInit(THETA, i, j, k)));
 
         float Cond = std::min<float>(prevGC(QV, i, j, k) + gridInit(QV, i, j, k),
           std::max<float>(0.0f, ((prevGC(QV, i, j, k) + gridInit(QV, i, j, k)) - qvs) / (1.0f + rsub))); // Condensation (qv -> qc)
@@ -287,12 +305,14 @@ void simulateSTEP2(
 
 /* STEP3: Move forward in time */
 void simulateSTEP3(
+  int nT,
   const float dT, const int gridX, const int gridY, const int gridZ, const float simulationTime,
   const float gridSizeI, const float gridSizeJ, float *gridSizeK,
   Grid3D& prevGC, Grid3D& currGC, Grid3D& nextGC,
   Grid3D& gridRslow, Grid3D& gridInit) {
 
-  for (int k = 1; k < gridZ - 1; k++) {
+  int span = (gridZ - 2 + numThreads - 1) / numThreads;
+  for (int k = 1 + nT * span; k < 1 + (nT + 1) * span && k < gridZ - 1; k++) {
     for (int j = 0; j < gridY; j++) {
       for (int i = 0; i < gridX; i++) {
 
@@ -341,12 +361,14 @@ void simulateSTEP3(
 
 /* STEP4: Radiation model */
 void simulateSTEP4(
+  int nT,
   const float dT, const int gridX, const int gridY, const int gridZ, const float simulationTime,
   const float gridSizeI, const float gridSizeJ, float *gridSizeK,
   Grid3D& prevGC, Grid3D& currGC, Grid3D& nextGC,
   Grid3D& gridRslow, Grid3D& gridInit, Ground3D& ground, RadStruct& st) {
 
-  for (int j = 0; j < gridY; j++) {
+  int span = (gridY + numThreads - 1) / numThreads;
+  for (int j = nT * span; j < (nT + 1) * span && j < gridY; j++) {
     for (int i = 0; i < gridX; i++) {
 
       const float T_M = 29.0f + 273.15f;// Invariable slab temperature //INIT 10.0f 32.0f
@@ -418,7 +440,7 @@ void simulateSTEP4(
       float delta = 0.409f*cos((2.0f * M_PI) * (dayInYearUTC - 173.0f) / (365.25f));//d_s: solarDeclineAngle
       float sinPSI = sin(lat) *sin(delta) - cos(lat) *cos(delta) *cos(((M_PI*t_UTC) / 12.0f) - longi);
 
-      float gamma = 0.0000010717f * powf(t_Local, 5.0f) + 0.0000818369f * powf(t_Local, 4.0f) - 0.0060500842f * powf(t_Local, 3.0f) + 0.0772306397f * powf(t_Local, 2.0f) + 0.1444444444f*t_Local - 1.8441558442f;
+      float gamma = ((((0.0000010717f * t_Local + 0.0000818369f) * t_Local - 0.0060500842f) * t_Local + 0.0772306397f) * t_Local + 0.1444444444f) * t_Local - 1.8441558442f;
 
       ////////////////////////////////////////
       // RADITATION
@@ -507,6 +529,10 @@ void initSimulation(const float _dT, const int _gridX, const int _gridY, const i
   printf("<<initSimulation\n");
 
   firstTime = false;
+  numThreads = std::thread::hardware_concurrency();
+  if (!numThreads)
+    numThreads = 1;
+  printf("<<initSimulation (numThreads=%d)\n", numThreads);
 }//
 
 
@@ -528,38 +554,55 @@ void simulateStep(const int numSteps, float& simulationTime) {
     int prevInd = (currInd - 1);
     if (prevInd < 0) prevInd = 2;  // Set the last step.
     // printf("Step %d: prev %d curr %d next %d\n", nS, prevInd, currInd, nextInd);
+    std::vector<std::thread> thread(numThreads);
 
     for (int i = 0; i < NUM_ELEM; i++) {
       memset(&gridRslow.var[i][0], 0, size_t(sizeof(float) * gridX * gridY * gridZ));
     }
 
     // Fundamental equations.
-    simulateSTEP1(
-      dT, gridX, gridY, gridZ, simulationTime,
-      gridSizeI, gridSizeJ, gridSizeK.data(),
-      grid3D[prevInd], grid3D[currInd], grid3D[nextInd],
-      gridRslow, gridInit);
+    for (unsigned nT = 0; nT < numThreads; nT++)
+      thread[nT] = std::thread(
+        simulateSTEP1, nT,
+        dT, gridX, gridY, gridZ, simulationTime,
+        gridSizeI, gridSizeJ, gridSizeK.data(),
+        std::ref(grid3D[prevInd]), std::ref(grid3D[currInd]), std::ref(grid3D[nextInd]),
+        std::ref(gridRslow), std::ref(gridInit));
+    for (unsigned nT = 0; nT < numThreads; nT++)
+      thread[nT].join();
 
     // Microphysics.
-    simulateSTEP2(
-      dT, gridX, gridY, gridZ, simulationTime,
-      gridSizeI, gridSizeJ, gridSizeK.data(),
-      grid3D[prevInd], grid3D[currInd], grid3D[nextInd],
-      gridRslow, gridInit, radStruct);
+    for (unsigned nT = 0; nT < numThreads; nT++)
+      thread[nT] = std::thread(
+        simulateSTEP2, nT,
+        dT, gridX, gridY, gridZ, simulationTime,
+        gridSizeI, gridSizeJ, gridSizeK.data(),
+        std::ref(grid3D[prevInd]), std::ref(grid3D[currInd]), std::ref(grid3D[nextInd]),
+        std::ref(gridRslow), std::ref(gridInit), std::ref(radStruct));
+    for (unsigned nT = 0; nT < numThreads; nT++)
+      thread[nT].join();
 
     // Move in time.
-    simulateSTEP3(
-      dT, gridX, gridY, gridZ, simulationTime,
-      gridSizeI, gridSizeJ, gridSizeK.data(),
-      grid3D[prevInd], grid3D[currInd], grid3D[nextInd],
-      gridRslow, gridInit);
+    for (unsigned nT = 0; nT < numThreads; nT++)
+      thread[nT] = std::thread(
+        simulateSTEP3, nT,
+        dT, gridX, gridY, gridZ, simulationTime,
+        gridSizeI, gridSizeJ, gridSizeK.data(),
+        std::ref(grid3D[prevInd]), std::ref(grid3D[currInd]), std::ref(grid3D[nextInd]),
+        std::ref(gridRslow), std::ref(gridInit));
+    for (unsigned nT = 0; nT < numThreads; nT++)
+      thread[nT].join();
 
     // Radiation.
-    simulateSTEP4(
-      dT, gridX, gridY, gridZ, simulationTime,
-      gridSizeI, gridSizeJ, gridSizeK.data(),
-      grid3D[prevInd], grid3D[currInd], grid3D[nextInd],
-      gridRslow, gridInit, ground, radStruct);
+    for (unsigned nT = 0; nT < numThreads; nT++)
+      thread[nT] = std::thread(
+        simulateSTEP4, nT,
+        dT, gridX, gridY, gridZ, simulationTime,
+        gridSizeI, gridSizeJ, gridSizeK.data(),
+        std::ref(grid3D[prevInd]), std::ref(grid3D[currInd]), std::ref(grid3D[nextInd]),
+        std::ref(gridRslow), std::ref(gridInit), std::ref(ground), std::ref(radStruct));
+    for (unsigned nT = 0; nT < numThreads; nT++)
+      thread[nT].join();
 
     currInd = (currInd + 1) % 3;  // 3 number of time array
 
